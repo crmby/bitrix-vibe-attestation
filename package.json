@@ -1,0 +1,1 @@
+{"name":"bitrix-sales-dashboard","version":"1.0.0","private":true,"type":"module","engines":{"node":">=20"},"scripts":{"start":"node server.mjs","demo":"DEMO_MODE=true node server.mjs","test":"node --test","package":"node scripts/package.mjs"}}

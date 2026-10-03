@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Дашборд продаж</title><link rel="icon" href="/_gw/icon"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+<header><div class="brand"><span class="logo">▥</span><span>Продажи<span class="brand-dot">.</span></span><span class="tag">CRM АНАЛИТИКА</span></div><span id="user">Битрикс24</span></header>
+<main>
+<div class="heading"><div><p class="eyebrow">ОБЗОР РЕЗУЛЬТАТОВ</p><h1>Дашборд продаж</h1><p class="muted">Вся воронка. Каждый менеджер. Один экран.</p></div><button id="refresh" class="secondary">↻ Обновить</button></div>
+<div id="demo" class="notice" hidden>Демонстрационные данные — это пример интерфейса, не данные вашего портала.</div>
+<form id="filters" class="filters">
+<label>Период<select id="preset"><option value="month">Этот месяц</option><option value="week">Эта неделя</option><option value="today">Сегодня</option><option value="custom">Произвольный</option></select></label>
+<label>С<input type="date" id="from" required></label><label>По<input type="date" id="to" required></label>
+<label>Воронка<select id="category"><option value="0">Основная воронка</option></select></label>
+<label>Валюта<select id="currency"><option value="">Автоматически</option></select></label>
+<button type="submit" class="primary">Применить</button>
+</form>
+<p class="micro" id="timezone"></p>
+<div id="status" role="status" aria-live="polite"></div>
+<div id="content" hidden>
+<section id="kpis" class="kpis" aria-label="Ключевые показатели"></section>
+<div class="split"><section class="panel"><div class="section-head"><div><h2>Воронка продаж</h2><p class="muted small">Сделки, созданные за период</p></div><div class="toggle"><button id="by-count" aria-pressed="true">Количество</button><button id="by-amount" aria-pressed="false">Сумма</button></div></div><div id="funnel"></div><p class="micro">Нажмите на стадию, чтобы увидеть сделки</p></section>
+<section class="panel"><div class="section-head"><div><h2>Динамика выручки</h2><p class="muted small">Успешные сделки по дате закрытия</p></div><strong id="chart-total"></strong></div><div id="chart"></div></section></div>
+<section class="panel"><div class="section-head"><div><h2>Команда · план и факт</h2><p class="muted small">Планы на выбранные даты, воронку и валюту</p></div><button id="edit-plans" class="secondary" hidden>Настроить планы</button></div><div class="table-wrap"><table><thead><tr><th>Менеджер</th><th>План</th><th>Факт · выручка</th><th>Выполнение ↓</th></tr></thead><tbody id="managers"></tbody></table></div><p class="micro">Факт включает только сделки, доступные текущему пользователю. Нажмите на имя для детализации.</p></section>
+<section class="panel"><div class="section-head"><div><h2>Последние сделки <span id="recent-count" class="count"></span></h2><p class="muted small">До 20 последних сделок по дате создания в выбранном периоде</p></div></div><div id="recent"></div></section>
+<footer><span id="updated"></span><span>Данные доступны в пределах ваших прав CRM</span></footer>
+</div>
+</main>
+<dialog id="detail"><div class="section-head"><h2 id="detail-title"></h2><button class="secondary" id="close-detail">Закрыть</button></div><div id="detail-body"></div><div id="detail-pages" class="pagination"></div></dialog>
+<dialog id="settings"><form id="plans-form"><div class="section-head"><h2>Планы команды</h2><button type="button" class="secondary" id="close-settings">Закрыть</button></div><p class="muted" id="plans-period"></p><div id="plan-inputs"></div><p id="plan-error" role="alert"></p><button class="primary" type="submit">Сохранить планы</button></form></dialog>
+</body></html>

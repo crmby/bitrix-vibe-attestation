@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+.deploy/
+data/
+dist/
+node_modules/
+*.log

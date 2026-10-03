@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { parseFilters, summarize } from '../lib/analytics.mjs';
+import { allPages, makeApi, loadCrm } from '../lib/api.mjs';
+import { createApp } from '../server.mjs';
+
+const filters = () => parseFilters(new URLSearchParams({from:'2026-10-01',to:'2026-10-31',category:'0',currency:'RUB',offset:'180'}));
+const deal = (extra={})=>({id:1,title:'Test',amount:100,currency:'RUB',categoryId:0,assignedById:1,stageId:'NEW',stageSemanticId:'P',createdAt:'2026-10-01T00:00:00+03:00',closedAt:'2026-10-05T00:00:00+03:00',...extra});
+test('KPI: created cohort vs won closure, currencies, pipeline, plan/fact and daily totals',()=>{
+  const deals=[deal(),deal({id:2,stageId:'CUSTOM_SUCCESS',stageSemanticId:'S',amount:200}),deal({id:3,createdAt:'2026-09-01',stageSemanticId:'S',amount:300}),deal({id:4,currency:'USD',amount:999}),deal({id:5,categoryId:1,amount:999}),deal({id:6,stageSemanticId:'F',amount:50})];
+  const r=summarize(deals,[{statusId:'CUSTOM_SUCCESS',name:'Победа'}],[{id:1,name:'Иван'}],filters(),{'1':1000});
+  assert.deepEqual({...r.kpi,conversion:0},{open:100,won:2,revenue:500,average:250,conversion:0});
+  assert.ok(Math.abs(r.kpi.conversion-100/3)<1e-10);
+  assert.equal(r.managers[0].fact,500);assert.equal(r.managers[0].percent,50);
+  assert.equal(r.daily.reduce((n,d)=>n+d.amount,0),500);assert.equal(r.created.length,3);
+  assert.equal(r.funnel.find(s=>s.id==='CUSTOM_SUCCESS').count,1);assert.equal(r.wonDeals.length,2);
+});
+test('empty data has finite zeros and zero-filled dates',()=>{const r=summarize([],[],[],filters());assert.deepEqual(r.kpi,{open:0,won:0,revenue:0,average:0,conversion:0});assert.equal(r.daily.length,31);});
+test('period includes first and last second, excludes following midnight (UTC+3)',()=>{
+  const dates=['2026-09-30T20:59:59Z','2026-09-30T21:00:00Z','2026-10-31T20:59:59Z','2026-10-31T21:00:00Z'];
+  const r=summarize(dates.map((createdAt,i)=>deal({id:i,createdAt})),[],[],filters());assert.equal(r.created.length,2);assert.equal(r.kpi.open,200);
+});
+test('invalid dates, ids, ranges, and offsets rejected',()=>{for(const [key,value] of [['from','2026-02-30'],['to','2026-09-01'],['category','../x'],['offset','9999'],['currency','<x>']]){const p=new URLSearchParams({from:'2026-10-01',to:'2026-10-31'});p.set(key,value);assert.throws(()=>parseFilters(p));}});
+test('bad amount or semantic field never silently treated as zero/open',()=>{assert.throws(()=>summarize([deal({amount:'oops'})],[],[],filters()));assert.throws(()=>summarize([deal({stageSemanticId:undefined})],[],[],filters()));});
+test('money sum avoids basic floating-point accumulation error',()=>{assert.equal(summarize([deal({amount:0.1}),deal({id:2,amount:0.2})],[],[],filters()).kpi.open,.3);});
+test('last deals sorted and limited to twenty',()=>{const r=summarize(Array.from({length:24},(_,i)=>deal({id:i,createdAt:`2026-10-${String(i+1).padStart(2,'0')}T12:00:00Z`})),[],[],filters());assert.equal(r.recent.length,20);assert.equal(r.recent[0].id,23);});
+test('pagination reads an exact multiple through empty final page, no total required',async()=>{const offsets=[];const rows=await allPages(async(p,b)=>{offsets.push(b.offset);assert.equal(b.autoWindow,false);return {data:b.offset<100?Array.from({length:50},(_,i)=>({id:b.offset+i})):[],meta:{hasMore:b.offset<100}};},'/x');assert.equal(rows.length,100);assert.deepEqual(offsets,[0,50,100]);});
+test('partial, duplicate, missing metadata, and oversized results rejected',async()=>{
+  for(const result of [{data:[{id:1}],meta:{hasMore:true,pageErrorSample:['failed']}},{data:[{id:1}]},{data:[{id:1},{id:1}],meta:{hasMore:false}}])await assert.rejects(()=>allPages(async()=>result,'/x'));
+  await assert.rejects(()=>allPages(async()=>({data:[{id:1},{id:2}],meta:{hasMore:false}}),'/x',{}, {maxRows:1}));
+});
+test('API forwards OAuth app key and this request session only',async()=>{const calls=[];const api=makeApi('app-secret','Bearer session-a',async(url,options)=>{calls.push(options);return {ok:true,json:async()=>({success:true,data:[]})};});await api('/v1/deals');assert.equal(calls[0].headers.Authorization,'Bearer session-a');assert.equal(calls[0].headers['X-Api-Key'],'app-secret');assert.equal(calls[0].redirect,'error');});
+test('CRM adapter uses category-specific status dictionary and GET users',async()=>{const calls=[];await loadCrm(async(p,b)=>{calls.push([p,b]);return {success:true,data:[],meta:{hasMore:false}};},{...filters(),category:'3'});assert.equal(calls.find(([p])=>p==='/v1/statuses/search')[1].filter.entityId,'DEAL_STAGE_3');assert.ok(calls.some(([p])=>p.startsWith('/v1/users?')));assert.equal(calls[1][1].filter.stageSemanticId,'S');});
+
+async function serve(t,options){const server=createApp(options);await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));return `http://127.0.0.1:${server.address().port}`;}
+const q='?from=2026-10-01&to=2026-10-31&category=0&currency=RUB&offset=180';
+test('production has no demo fallback and refuses personal keys or missing sessions',async t=>{const url=await serve(t,{demo:false,key:'vibe_app_test'});assert.equal((await fetch(url+'/api/dashboard'+q)).status,401);assert.equal((await fetch(url+'/')).status,200);assert.equal((await fetch(url+'/.env')).status,404);assert.equal((await fetch(url+'/api/dashboard'+q,{headers:{'X-Vibe-Authorization':'Bearer vibe_session_abc','X-Vibe-Caller-Kind':'external-api'}})).status,401);});
+test('demo endpoint and plans persist for exact filter without CRM credentials',async t=>{const dataDir=await mkdtemp(path.join(os.tmpdir(),'sales-test-'));const url=await serve(t,{demo:true,dataDir});let r=await fetch(url+'/api/dashboard'+q);assert.equal(r.status,200);assert.equal((await r.json()).demo,true);r=await fetch(url+'/api/plans'+q,{method:'PUT',headers:{'Content-Type':'application/json','X-Dashboard-Request':'1'},body:'{"1":12345}'});assert.equal(r.status,200);const result=await (await fetch(url+'/api/dashboard'+q)).json();assert.equal(result.managers.find(m=>m.id==='1').plan,12345);const denied=await fetch(url+'/api/plans'+q,{method:'PUT',headers:{'Content-Type':'application/json'},body:'{}'});assert.equal(denied.status,403);});
+test('plan writes require verified isAdmin, not spoofable role header',async t=>{const apiFactory=()=>async p=>({data:p==='/v1/me'?{portalId:'portal-a'}:{id:1,isAdmin:false}});const url=await serve(t,{demo:false,key:'vibe_app_test',apiFactory});const r=await fetch(url+'/api/plans'+q,{method:'PUT',headers:{'Content-Type':'application/json','X-Dashboard-Request':'1','X-Vibe-Authorization':'Bearer vibe_session_test','X-Vibe-User-Role':'ADMIN'},body:'{}'});assert.equal(r.status,403);});
