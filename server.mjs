@@ -4,12 +4,26 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { AppError, parseFilters, summarize } from './lib/analytics.mjs';
-import { makeApi, loadCrm } from './lib/api.mjs';
+import { isEmployeeSession, makeApi, loadDeals, loadDictionaries } from './lib/api.mjs';
 import { demoData } from './lib/demo.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+const cacheTtl = 5 * 60 * 1000;
+
+async function cached(cache, key, refresh, load) {
+  const entry = cache.get(key);
+  if (!refresh && entry && Date.now() - entry.at < cacheTtl) return entry;
+  const next = { data: await load(), at: Date.now() };
+  cache.delete(key);
+  cache.set(key, next);
+  if (cache.size > 64) cache.delete(cache.keys().next().value);
+  return next;
+}
+
 export function createApp({ demo = process.env.DEMO_MODE === 'true', key = process.env.VIBE_APP_KEY || '', dataDir = process.env.DATA_DIR || path.join(root,'data'), apiFactory = makeApi } = {}) {
   const active = new Set();
+  const snapshots = new Map();
+  const dictionaries = new Map();
   return http.createServer(async (req, res) => {
     res.setHeader('Cache-Control','no-store'); res.setHeader('X-Content-Type-Options','nosniff');
     res.setHeader('Referrer-Policy','no-referrer');
@@ -27,18 +41,20 @@ export function createApp({ demo = process.env.DEMO_MODE === 'true', key = proce
       if (url.pathname === '/health' && req.method === 'GET') return json(200,{ok:true});
       if (!['/api/dashboard','/api/plans'].includes(url.pathname)) throw new AppError(404,'Не найдено.');
       if ((url.pathname === '/api/dashboard' && req.method !== 'GET') || (url.pathname === '/api/plans' && req.method !== 'PUT')) throw new AppError(405,'Метод не поддерживается.');
-      let api, profile, portal = 'demo', userId = 'demo';
+      let api, profile, session, portal = 'demo', userId = 'demo';
       if (!demo) {
+        session = req.headers['x-vibe-authorization'];
+        if (!isEmployeeSession(session) || req.headers['x-vibe-caller-kind']) throw new AppError(401,'Откройте приложение из меню Битрикс24. Требуется пользовательская сессия.');
         if (!key.startsWith('vibe_app_')) throw new AppError(503,'Настройте OAuth-ключ VIBE_APP_KEY на сервере.');
-        const session = req.headers['x-vibe-authorization'];
-        if (!/^Bearer vibe_session_[A-Za-z0-9_-]+$/.test(session || '') || req.headers['x-vibe-caller-kind']) throw new AppError(401,'Откройте приложение из меню Битрикс24. Требуется пользовательская сессия.');
         api = apiFactory(key, session);
         const me = await api('/v1/me');
-        portal = String(me.data.portalId || '');
-        if (!portal) throw new AppError(502,'Не удалось определить портал пользователя.');
+        portal = me.data?.portalId;
+        if (typeof portal !== 'string' || !portal) throw new AppError(502,'Не удалось определить портал пользователя.');
         profile = (await api('/v1/users/me')).data;
-        if (!profile?.id) throw new AppError(401,'Не удалось определить пользователя.');
-        userId = String(profile.id);
+        userId = String(profile?.id ?? '');
+        if (!/^\d+$/.test(userId) || userId !== String(me.data?.currentUser?.bitrixUserId ?? '')) {
+          throw new AppError(401,'Не удалось подтвердить сессию пользователя. Откройте приложение из Битрикс24 заново.');
+        }
       }
       const filters = parseFilters(url.searchParams);
       const planId = createHash('sha256').update([portal,filters.from,filters.to,filters.offset,filters.category,filters.currency || 'RUB'].join('|')).digest('hex');
@@ -55,17 +71,29 @@ export function createApp({ demo = process.env.DEMO_MODE === 'true', key = proce
         await writeFile(temp,JSON.stringify(plans),{mode:0o600}); await rename(temp,planPath);
         return json(200,{success:true});
       }
-      lock = `${portal}:${userId}`;
+      lock = JSON.stringify([portal, userId]);
       if (active.has(lock)) { lock = undefined; throw new AppError(429,'Дождитесь завершения предыдущего запроса.'); }
       active.add(lock);
-      const crm = demo ? demoData() : await loadCrm(api,filters);
+      let crm, updatedAt = Date.now();
+      if (demo) {
+        crm = demoData();
+      } else {
+        const sessionId = createHash('sha256').update(session).digest('hex');
+        const scope = [portal, userId, sessionId, filters.category];
+        const refresh = url.searchParams.get('refresh') === '1';
+        const deadline = Date.now() + 90000;
+        const snapshot = await cached(snapshots, JSON.stringify([...scope, filters.start, filters.end]), refresh, () => loadDeals(api, filters, deadline));
+        const dictionary = await cached(dictionaries, JSON.stringify(scope), refresh, () => loadDictionaries(api, filters.category, deadline));
+        crm = { deals: snapshot.data, ...dictionary.data };
+        updatedAt = snapshot.at;
+      }
       if (!filters.currency) {
         filters.currency = summarize(crm.deals,crm.stages,crm.users,filters).currency;
       }
       const readId = createHash('sha256').update([portal,filters.from,filters.to,filters.offset,filters.category,filters.currency].join('|')).digest('hex');
       let plans = {}; try { plans = JSON.parse(await readFile(path.join(dataDir,`${readId}.json`),'utf8')); } catch(e) { if(e.code!=='ENOENT') throw e; }
       const summary = summarize(crm.deals,crm.stages,crm.users,filters,plans);
-      json(200,{...summary,categories:crm.categories,filters,demo,canEditPlans:demo || profile?.isAdmin===true,updatedAt:new Date().toISOString(),user:demo?'Демонстрационный режим':`${profile.name || ''} ${profile.lastName || ''}`.trim()});
+      json(200,{...summary,categories:crm.categories,filters,demo,canEditPlans:demo || profile?.isAdmin===true,updatedAt:new Date(updatedAt).toISOString(),user:demo?'Демонстрационный режим':`${profile.name || ''} ${profile.lastName || ''}`.trim()});
     } catch(e) {
       json(e.status || 500,{error:e.status ? e.message : 'Ошибка сервера. Повторите запрос или обратитесь к администратору.'});
     } finally { if(lock) active.delete(lock); }

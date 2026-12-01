@@ -4,7 +4,7 @@ import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { parseFilters, summarize } from '../lib/analytics.mjs';
-import { allPages, makeApi, loadCrm } from '../lib/api.mjs';
+import { allPages, makeApi, loadDeals, loadDictionaries } from '../lib/api.mjs';
 import { createApp } from '../server.mjs';
 
 const filters = () => parseFilters(new URLSearchParams({from:'2026-10-01',to:'2026-10-31',category:'0',currency:'RUB',offset:'180'}));
@@ -32,11 +32,48 @@ test('partial, duplicate, missing metadata, and oversized results rejected',asyn
   for(const result of [{data:[{id:1}],meta:{hasMore:true,pageErrorSample:['failed']}},{data:[{id:1}]},{data:[{id:1},{id:1}],meta:{hasMore:false}}])await assert.rejects(()=>allPages(async()=>result,'/x'));
   await assert.rejects(()=>allPages(async()=>({data:[{id:1},{id:2}],meta:{hasMore:false}}),'/x',{}, {maxRows:1}));
 });
-test('API forwards OAuth app key and this request session only',async()=>{const calls=[];const api=makeApi('app-secret','Bearer session-a',async(url,options)=>{calls.push(options);return {ok:true,json:async()=>({success:true,data:[]})};});await api('/v1/deals');assert.equal(calls[0].headers.Authorization,'Bearer session-a');assert.equal(calls[0].headers['X-Api-Key'],'app-secret');assert.equal(calls[0].redirect,'error');});
-test('CRM adapter uses category-specific status dictionary and GET users',async()=>{const calls=[];await loadCrm(async(p,b)=>{calls.push([p,b]);return {success:true,data:[],meta:{hasMore:false}};},{...filters(),category:'3'});assert.equal(calls.find(([p])=>p==='/v1/statuses/search')[1].filter.entityId,'DEAL_STAGE_3');assert.ok(calls.some(([p])=>p.startsWith('/v1/users?')));assert.equal(calls[1][1].filter.stageSemanticId,'S');});
+test('API forwards OAuth app key and this request session only',async()=>{const calls=[];const fetcher=async(url,options)=>{calls.push(options);return {ok:true,json:async()=>({success:true,data:[]})};};const api=makeApi('vibe_app_test','Bearer vibe_session_a',fetcher);await api('/v1/deals');assert.equal(calls[0].headers.Authorization,'Bearer vibe_session_a');assert.equal(calls[0].headers['X-Api-Key'],'vibe_app_test');assert.equal(calls[0].redirect,'error');await assert.rejects(makeApi('vibe_app_test',undefined,fetcher)('/v1/deals'),{status:401});assert.equal(calls.length,1);});
+test('CRM adapter uses category-specific status dictionary and GET users',async()=>{const calls=[];const api=async(p,b)=>{calls.push([p,b]);return {success:true,data:[],meta:{hasMore:false}};};await loadDeals(api,{...filters(),category:'3'});await loadDictionaries(api,'3');assert.equal(calls.find(([p])=>p==='/v1/statuses/search')[1].filter.entityId,'DEAL_STAGE_3');assert.ok(calls.some(([p])=>p.startsWith('/v1/users?')));assert.equal(calls[1][1].filter.stageSemanticId,'S');});
 
 async function serve(t,options){const server=createApp(options);await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));return `http://127.0.0.1:${server.address().port}`;}
 const q='?from=2026-10-01&to=2026-10-31&category=0&currency=RUB&offset=180';
 test('production has no demo fallback and refuses personal keys or missing sessions',async t=>{const url=await serve(t,{demo:false,key:'vibe_app_test'});assert.equal((await fetch(url+'/api/dashboard'+q)).status,401);assert.equal((await fetch(url+'/')).status,200);assert.equal((await fetch(url+'/.env')).status,404);assert.equal((await fetch(url+'/api/dashboard'+q,{headers:{'X-Vibe-Authorization':'Bearer vibe_session_abc','X-Vibe-Caller-Kind':'external-api'}})).status,401);});
 test('demo endpoint and plans persist for exact filter without CRM credentials',async t=>{const dataDir=await mkdtemp(path.join(os.tmpdir(),'sales-test-'));const url=await serve(t,{demo:true,dataDir});let r=await fetch(url+'/api/dashboard'+q);assert.equal(r.status,200);assert.equal((await r.json()).demo,true);r=await fetch(url+'/api/plans'+q,{method:'PUT',headers:{'Content-Type':'application/json','X-Dashboard-Request':'1'},body:'{"1":12345}'});assert.equal(r.status,200);const result=await (await fetch(url+'/api/dashboard'+q)).json();assert.equal(result.managers.find(m=>m.id==='1').plan,12345);const denied=await fetch(url+'/api/plans'+q,{method:'PUT',headers:{'Content-Type':'application/json'},body:'{}'});assert.equal(denied.status,403);});
-test('plan writes require verified isAdmin, not spoofable role header',async t=>{const apiFactory=()=>async p=>({data:p==='/v1/me'?{portalId:'portal-a'}:{id:1,isAdmin:false}});const url=await serve(t,{demo:false,key:'vibe_app_test',apiFactory});const r=await fetch(url+'/api/plans'+q,{method:'PUT',headers:{'Content-Type':'application/json','X-Dashboard-Request':'1','X-Vibe-Authorization':'Bearer vibe_session_test','X-Vibe-User-Role':'ADMIN'},body:'{}'});assert.equal(r.status,403);});
+test('plan writes require verified isAdmin, not spoofable role header',async t=>{const apiFactory=()=>async p=>({data:p==='/v1/me'?{portalId:'portal-a',currentUser:{bitrixUserId:'1'}}:{id:1,isAdmin:false}});const url=await serve(t,{demo:false,key:'vibe_app_test',apiFactory});const r=await fetch(url+'/api/plans'+q,{method:'PUT',headers:{'Content-Type':'application/json','X-Dashboard-Request':'1','X-Vibe-Authorization':'Bearer vibe_session_test','X-Vibe-User-Role':'ADMIN'},body:'{}'});assert.equal(r.status,403);});
+
+test('dashboard verifies the session before reading caches and isolates deals and dictionaries', async t => {
+  const calls = [];
+  let valid = true;
+  const apiFactory = (_, session) => async (endpoint, body) => {
+    calls.push([session, endpoint]);
+    const id = session.endsWith('_b') ? 2 : 1;
+    if (endpoint === '/v1/me') return { data: { portalId: 'portal-a', currentUser: valid ? { bitrixUserId: String(id) } : null } };
+    if (endpoint === '/v1/users/me') return { data: { id, name: `Сотрудник ${id}` } };
+    let rows = [];
+    if (endpoint === '/v1/deals/search' && body.filter.createdAt) rows = [deal({ id, assignedById: id })];
+    if (endpoint === '/v1/deal-categories/search') rows = [{ id: 0, name: `Воронка ${id}` }];
+    return { data: rows, meta: { hasMore: false } };
+  };
+  const url = await serve(t, { demo: false, key: 'vibe_app_test', apiFactory });
+  const request = (session, extra = '') => fetch(url + '/api/dashboard' + q + extra, {
+    headers: { 'X-Vibe-Authorization': `Bearer vibe_session_${session}`, 'X-Vibe-User-Name': 'Forged name' }
+  });
+  for (const [session, id] of [['a', 1], ['b', 2], ['a', 1]]) {
+    const response = await request(session);
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.recent[0].id, id);
+    assert.equal(data.categories[0].name, `Воронка ${id}`);
+    assert.equal(data.user, `Сотрудник ${id}`);
+  }
+  const count = endpoint => calls.filter(([session, path]) => session.endsWith('_a') && path === endpoint).length;
+  assert.equal(count('/v1/users/me'), 2);
+  assert.equal(count('/v1/deals/search'), 2);
+  assert.equal(count('/v1/deal-categories/search'), 1);
+  assert.equal((await request('a', '&refresh=1')).status, 200);
+  assert.equal(count('/v1/deals/search'), 4);
+  assert.equal(count('/v1/deal-categories/search'), 2);
+  valid = false;
+  assert.equal((await request('a')).status, 401);
+  assert.equal(count('/v1/deals/search'), 4);
+});
